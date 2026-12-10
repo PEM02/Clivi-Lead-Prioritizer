@@ -1,0 +1,67 @@
+project:
+  name: "clivi-lead-prioritizer"
+  timezone: "America/Mexico_City"
+  queue_cutoff_hour: 8
+
+paths:
+  raw_leads: "data/raw/leads_ficticios.csv"
+  raw_spend: "data/raw/gasto_por_canal.csv"
+  clean_leads: "data/processed/leads_clean.parquet"
+  anomalies_leads: "data/processed/leads_anomalies.parquet"
+  morning_queue: "data/outputs/cola_matutina.csv"
+  impact_simulation: "data/outputs/simulacion_impacto.json"
+  audit_log: "data/outputs/audit_log.csv"
+  history_dir: "data/outputs/historico"
+  model_bundle: "artifacts/model_bundle.joblib"
+  candidate_bundle: "artifacts/candidate_bundle.joblib"
+  reference_profile: "artifacts/reference_profile.json"
+  drift_report: "artifacts/drift_report.json"
+
+etl:
+  min_valid_age: 18
+  max_valid_age: 100
+  valid_results:
+    - "venta"
+    - "en_seguimiento"
+    - "no_contesta"
+    - "no_interesado"
+    - "sin_contactar"
+
+training:
+  test_size_days: 10
+  recent_open_censored_days: 5
+  random_state: 42
+  calibration_method: "sigmoid"
+  calibration_cv: 5
+  lgbm_params:
+    n_estimators: 120
+    learning_rate: 0.03
+    max_depth: 3
+    num_leaves: 7
+    min_child_samples: 20
+    subsample: 0.8
+    colsample_bytree: 0.8
+    reg_alpha: 1.0
+    reg_lambda: 2.0
+    random_state: 42
+    verbose: -1
+  promotion_rules:
+    min_pr_auc_delta: -0.01
+    max_brier_delta: 0.01
+
+scoring:
+  advisors_count: 5
+  calls_per_advisor_per_day: 25
+  avg_call_minutes: 10.0
+  fast_contact_threshold_minutes: 30.0
+  urgent_wait_hours: 12.0
+  decay_half_life_hours: 18.0
+  tier_thresholds:
+    p1_hot_min_expected_revenue: 160.0
+    p2_warm_min_expected_revenue: 80.0
+
+monitoring:
+  psi_warning: 0.10
+  psi_critical: 0.25
+  ks_pvalue_threshold: 0.05
+  recent_window_days: 10

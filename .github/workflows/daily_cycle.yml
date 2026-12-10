@@ -1,0 +1,46 @@
+name: Clivi Daily Queue Cycle
+
+on:
+  schedule:
+    # 20:00 America/Mexico_City (UTC-6 -> 02:00 UTC next day): Cierre de jornada e informe diario
+    - cron: "0 2 * * *"
+    # 07:55 America/Mexico_City (UTC-6 -> 13:55 UTC): Reajuste matutino con leads nocturnos y monitoreo de drift
+    - cron: "55 13 * * *"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Acción a ejecutar (close-day | start-day | drift)"
+        required: true
+        default: "start-day"
+        type: choice
+        options:
+          - close-day
+          - start-day
+          - drift
+
+jobs:
+  run-cycle:
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Execute scheduled or manual cycle step
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            uv run clivi-prioritizer ${{ inputs.action }}
+          elif [ "${{ github.event.schedule }}" = "0 2 * * *" ]; then
+            uv run clivi-prioritizer close-day --actor "Cron-20h"
+          else
+            uv run clivi-prioritizer start-day
+            uv run clivi-prioritizer drift
+          fi
