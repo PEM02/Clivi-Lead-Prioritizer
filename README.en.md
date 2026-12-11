@@ -107,6 +107,7 @@ The repository includes `requirements.txt`, `packages.txt`, and automatic first-
 
 1. Push the repository to GitHub.
 2. In **Streamlit Community Cloud** (`share.streamlit.io`), create a new app pointing to `app/dashboard.py` using **Python 3.11**.
-3. *(Optional — Phase 2 shared cloud persistence):* [sql/supabase_schema.sql](sql/supabase_schema.sql) (`queue_state`, `daily_reports`, `audit_log`), `storage.py`, and [.github/workflows/daily_cycle.yml](.github/workflows/daily_cycle.yml) provide the foundation for **Supabase** synchronization (live write-through implemented; bidirectional cloud reads scoped for 24/7 production rollout).
+3. *(Optional — Live Google Sheets Sync):* Set `LEADS_SHEET_CSV_URL = "https://docs.google.com/spreadsheets/d/<ID>/edit#gid=0"` in **App Settings → Secrets** (with the sheet shared as read-only or published as CSV). The monitor automatically pulls updates every 30 s while preserving today's call progress.
+4. *(Optional — Phase 2 shared cloud persistence):* [sql/supabase_schema.sql](sql/supabase_schema.sql) (`queue_state`, `daily_reports`, `audit_log`), `storage.py`, and [.github/workflows/daily_cycle.yml](.github/workflows/daily_cycle.yml) provide the foundation for **Supabase** synchronization (live write-through implemented; bidirectional cloud reads scoped for 24/7 production rollout).
 
 > **Access Security Note:** Role- and advisor-specific links are managed internally and intentionally omitted from this repository. For public internet exposure, run behind HTTPS with signed access tokens or lightweight authentication.

@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import os
+import re
 import sys
 import threading
+import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -116,7 +122,114 @@ def _log_audit_event(
 @st.cache_resource
 def _get_sync_state() -> dict[str, Any]:
     """Shared lock and signature cache so concurrent refreshes only sync once per CSV save."""
-    return {"lock": threading.Lock(), "last_synced_sig": None, "last_sync_error": None}
+    return {
+        "lock": threading.Lock(),
+        "last_synced_sig": None,
+        "last_sync_error": None,
+        "last_sheet_check_ts": 0.0,
+        "last_sheet_hash": None,
+        "last_sheet_sync_at": None,
+    }
+
+
+def _get_google_sheet_csv_url() -> str:
+    """Read optional LEADS_SHEET_CSV_URL from Streamlit secrets or environment and normalize to CSV export URL."""
+    url = os.environ.get("LEADS_SHEET_CSV_URL", "").strip()
+    if not url:
+        try:
+            url = str(st.secrets.get("LEADS_SHEET_CSV_URL", "")).strip()
+        except Exception:
+            url = ""
+    if not url:
+        return ""
+
+    # Already a direct CSV export or published CSV link
+    if "output=csv" in url or "format=csv" in url:
+        return url
+
+    # Auto-convert standard Google Sheets URL (/spreadsheets/d/<ID>/edit#gid=<GID>) to CSV export
+    match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", url)
+    if match:
+        sheet_id = match.group(1)
+        gid_match = re.search(r"gid=(\d+)", url)
+        gid = gid_match.group(1) if gid_match else "0"
+        return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+    return url
+
+
+def _sync_google_sheet_if_configured(
+    *,
+    force: bool = False,
+    preserve_today_state: bool = True,
+    interval_seconds: float = 30.0,
+) -> tuple[bool, str]:
+    """Pull live CSV from Google Sheets if LEADS_SHEET_CSV_URL is set and content changed."""
+    url = _get_google_sheet_csv_url()
+    if not url or not model_path.exists():
+        return False, "Google Sheets no configurado."
+
+    state = _get_sync_state()
+    now = time.monotonic()
+    if not force and (now - state["last_sheet_check_ts"]) < interval_seconds:
+        return False, "Sin cambios pendientes."
+
+    with state["lock"]:
+        now = time.monotonic()
+        if not force and (now - state["last_sheet_check_ts"]) < interval_seconds:
+            return False, "Sin cambios pendientes."
+        state["last_sheet_check_ts"] = now
+
+        try:
+            sep = "&" if "?" in url else "?"
+            req = urllib.request.Request(
+                f"{url}{sep}_t={int(time.time())}",
+                headers={"User-Agent": "CliviLeadPrioritizer/1.0"},
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                raw_bytes = resp.read()
+
+            if not raw_bytes or raw_bytes.lstrip()[:15].lower().startswith((b"<!doctype", b"<html")):
+                msg = (
+                    "Google Sheets devolvió HTML en lugar de CSV. "
+                    "Verifica que la hoja esté compartida como 'Cualquiera con el enlace puede ver' "
+                    "o publicada en la web como CSV."
+                )
+                state["last_sync_error"] = msg
+                return False, msg
+
+            content_hash = hashlib.sha256(raw_bytes).hexdigest()
+            if not force and state["last_sheet_hash"] == content_hash:
+                return False, "La hoja de Google no tiene cambios nuevos."
+
+            # Validate required columns before overwriting master CSV
+            preview_df = pd.read_csv(io.BytesIO(raw_bytes), nrows=5)
+            preview_cols = {str(c).strip().lstrip("\ufeff") for c in preview_df.columns}
+            required_cols = {"lead_id", "fecha_registro", "canal", "telefono", "resultado", "plan_de_interes"}
+            missing = sorted(required_cols - preview_cols)
+            if missing:
+                msg = f"A la hoja de Google le faltan columnas obligatorias: {', '.join(missing)}"
+                state["last_sync_error"] = msg
+                return False, msg
+
+            raw_leads_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_raw = raw_leads_path.with_suffix(".sheet.tmp.csv")
+            tmp_raw.write_bytes(raw_bytes)
+            tmp_raw.replace(raw_leads_path)
+
+            run_etl(settings)
+            score_res = run_scoring(
+                settings,
+                preserve_today_state=(preserve_today_state and queue_path.exists()),
+            )
+            raw_stat = raw_leads_path.stat()
+            state["last_synced_sig"] = (raw_stat.st_mtime, raw_stat.st_size)
+            state["last_sheet_hash"] = content_hash
+            state["last_sheet_sync_at"] = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+            state["last_sync_error"] = None
+            return True, f"Sincronizado desde Google Sheets ({score_res.queue_size:,} leads en cola)."
+        except Exception as exc:
+            state["last_sync_error"] = f"Error al leer Google Sheets: {exc}"
+            return False, state["last_sync_error"]
 
 
 def _sync_if_master_csv_updated() -> bool:
@@ -160,6 +273,7 @@ def _sync_if_master_csv_updated() -> bool:
 
 
 def _read_queue_live(path: Path) -> pd.DataFrame:
+    _sync_google_sheet_if_configured(force=False, preserve_today_state=True)
     _sync_if_master_csv_updated()
     df = pd.read_csv(path)
     for col, default in [("estado_cola", "pendiente"), ("atendido_por", ""), ("atendido_at", "")]:
@@ -568,6 +682,31 @@ def _render_coordinator_view() -> None:
             pass
 
     with st.expander("Cargar CSV del CRM (mañana / actualización del día)", expanded=False):
+        sheet_url = _get_google_sheet_csv_url()
+        if sheet_url:
+            last_gs = _get_sync_state().get("last_sheet_sync_at") or "pendiente"
+            gs1, gs2 = st.columns([2.2, 1.2])
+            gs1.caption(f"Google Sheets conectado (auto-sync cada 30 s) · Última sincronización: `{last_gs}`")
+            if gs2.button("Sincronizar Google Sheets ahora", use_container_width=True):
+                updated, msg = _sync_google_sheet_if_configured(force=True, preserve_today_state=True)
+                if updated:
+                    _log_audit_event(
+                        rol="coordinador",
+                        usuario="Coordinador",
+                        accion="sync_google_sheets",
+                        detalle=msg,
+                    )
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.info(msg)
+            st.divider()
+        else:
+            st.caption(
+                "Tip nube: configura `LEADS_SHEET_CSV_URL` en Streamlit Secrets para sincronizar "
+                "automáticamente desde una hoja de Google Sheets cada 30 s."
+            )
+
         modo_carga = st.radio(
             "Modo de carga",
             [
