@@ -144,17 +144,50 @@ def _get_google_sheet_csv_url() -> str:
         return ""
 
     # Already a direct CSV export or published CSV link
-    if "output=csv" in url or "format=csv" in url:
+    if "output=csv" in url or "format=csv" in url or "tqx=out:csv" in url:
         return url
 
-    # Auto-convert standard Google Sheets URL (/spreadsheets/d/<ID>/edit#gid=<GID>) to CSV export
+    # Auto-convert standard Google Sheets URL (/spreadsheets/d/<ID>/edit...) to CSV export
     match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", url)
     if match:
         sheet_id = match.group(1)
         gid_match = re.search(r"gid=(\d+)", url)
-        gid = gid_match.group(1) if gid_match else "0"
-        return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid}"
+        if gid_match:
+            return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv&gid={gid_match.group(1)}"
+        # Omit gid when not specified so Google automatically exports the first tab
+        return f"https://docs.google.com/spreadsheets/d/{sheet_id}/export?format=csv"
     return url
+
+
+def _fetch_google_sheet_bytes(url: str) -> bytes:
+    """Download CSV bytes from Google Sheets without invalid query params, with gviz fallback."""
+    headers = {
+        "User-Agent": "CliviLeadPrioritizer/1.0",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
+    candidate_urls = [url]
+    match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", url)
+    if match and "gviz/tq" not in url:
+        sheet_id = match.group(1)
+        gid_match = re.search(r"gid=(\d+)", url)
+        gviz = f"https://docs.google.com/spreadsheets/d/{sheet_id}/gviz/tq?tqx=out:csv"
+        if gid_match:
+            gviz += f"&gid={gid_match.group(1)}"
+        candidate_urls.append(gviz)
+
+    last_exc: Exception | None = None
+    for candidate in candidate_urls:
+        try:
+            req = urllib.request.Request(candidate, headers=headers)
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                return resp.read()
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("No se pudo descargar la hoja de Google.")
 
 
 def _sync_google_sheet_if_configured(
@@ -180,13 +213,7 @@ def _sync_google_sheet_if_configured(
         state["last_sheet_check_ts"] = now
 
         try:
-            sep = "&" if "?" in url else "?"
-            req = urllib.request.Request(
-                f"{url}{sep}_t={int(time.time())}",
-                headers={"User-Agent": "CliviLeadPrioritizer/1.0"},
-            )
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                raw_bytes = resp.read()
+            raw_bytes = _fetch_google_sheet_bytes(url)
 
             if not raw_bytes or raw_bytes.lstrip()[:15].lower().startswith((b"<!doctype", b"<html")):
                 msg = (
