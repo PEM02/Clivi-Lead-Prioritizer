@@ -15,6 +15,8 @@ from clivi_prioritizer.etl.cleaner import clean_leads_dataframe, parse_mixed_dat
 from clivi_prioritizer.model.features import ALL_MODEL_FEATURES, build_feature_frame
 from clivi_prioritizer.model.scorer import (
     close_day,
+    reassign_advisor_pending_calls,
+    reassign_lead_advisor,
     run_scoring,
     score_incoming_lead,
     start_new_day,
@@ -228,6 +230,20 @@ def test_end_to_end_pipeline_in_isolated_temp_workspace(tmp_path: Path) -> None:
     preserved_q = pd.read_csv(score_res.queue_path)
     assert preserved_q.loc[preserved_q["lead_id"] == first_lead, "estado_cola"].iloc[0] == "contesto"
     assert preserved_q.loc[preserved_q["lead_id"] == second_lead, "estado_cola"].iloc[0] == "no_contesto"
+
+    # 4c-bis. Coordinator reassignment (single lead & bulk advisor transfer) persists across mid-day re-scoring
+    third_lead = str(queue_df.iloc[2]["lead_id"])
+    orig_third_adv = str(queue_df.iloc[2]["asesor_sugerido"])
+    alt_adv = "Asesor E" if orig_third_adv != "Asesor E" else "Asesor D"
+    r_single = reassign_lead_advisor(third_lead, alt_adv, cfg)
+    assert r_single["new_advisor"] == alt_adv
+    run_scoring(cfg, preserve_today_state=True)
+    after_sync_q = pd.read_csv(score_res.queue_path)
+    assert after_sync_q.loc[after_sync_q["lead_id"] == third_lead, "asesor_sugerido"].iloc[0] == alt_adv
+
+    r_bulk = reassign_advisor_pending_calls(alt_adv, None, cfg, only_today_capacity=True)
+    assert r_bulk["moved_count"] > 0
+    assert sum(r_bulk["distribution"].values()) == r_bulk["moved_count"]
 
     # 4d. Daily close archives real call counts (no estimated revenue); start_new_day resets cleanly
     rep = close_day(cfg, fecha_corte="2026-11-09", actor="TestCoord")

@@ -397,8 +397,7 @@ def run_scoring(
     if prev_state_map:
         for idx, lid in actionable["lead_id"].astype(str).items():
             if lid in prev_state_map and prev_state_map[lid]["asesor_sugerido"] in known_advisors:
-                if prev_state_map[lid]["estado_cola"] != "pendiente":
-                    actionable.at[idx, "asesor_sugerido"] = prev_state_map[lid]["asesor_sugerido"]
+                actionable.at[idx, "asesor_sugerido"] = prev_state_map[lid]["asesor_sugerido"]
 
     actionable["accion_sugerida"] = actionable.apply(_suggest_action, axis=1)
     actionable["en_capacidad_hoy"] = _recompute_per_advisor_capacity(actionable, cfg)
@@ -702,6 +701,109 @@ def update_lead_call_status(
     if sb.enabled:
         sb.upsert_records("queue_state", [updated_row], on_conflict="lead_id")
     return updated_row
+
+
+def reassign_lead_advisor(
+    lead_id: str,
+    new_advisor: str,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Reassign a single lead to another advisor, recompute per-advisor capacity, and persist atomically."""
+    cfg = settings or load_settings()
+    queue_path = cfg.resolve_path(cfg.paths.morning_queue)
+    if not queue_path.exists():
+        raise FileNotFoundError(f"Queue CSV not found at {queue_path}.")
+
+    clean_advisor = str(new_advisor).strip()
+    if not clean_advisor:
+        raise ValueError("El asesor destino no puede estar vacío.")
+
+    with _QUEUE_LOCK:
+        df = pd.read_csv(queue_path)
+        mask = df["lead_id"].astype(str) == str(lead_id)
+        if not mask.any():
+            raise KeyError(f"Lead {lead_id} not found in queue.")
+
+        old_advisor = str(df.loc[mask, "asesor_sugerido"].iloc[0])
+        df.loc[mask, "asesor_sugerido"] = clean_advisor
+        df["en_capacidad_hoy"] = _recompute_per_advisor_capacity(df, cfg)
+        _atomic_write_csv(df, queue_path)
+
+    updated_row = df.loc[df["lead_id"].astype(str) == str(lead_id)].iloc[0].to_dict()
+    sb = get_supabase_client()
+    if sb.enabled:
+        sb.upsert_records("queue_state", [updated_row], on_conflict="lead_id")
+    return {
+        "lead_id": str(lead_id),
+        "old_advisor": old_advisor,
+        "new_advisor": clean_advisor,
+        "row": updated_row,
+    }
+
+
+def reassign_advisor_pending_calls(
+    from_advisor: str,
+    target_advisor: str | None = None,
+    settings: Settings | None = None,
+    *,
+    only_today_capacity: bool = True,
+) -> dict[str, Any]:
+    """Reassign all pending calls of an advisor to a specific teammate or evenly across the rest."""
+    cfg = settings or load_settings()
+    queue_path = cfg.resolve_path(cfg.paths.morning_queue)
+    if not queue_path.exists():
+        raise FileNotFoundError(f"Queue CSV not found at {queue_path}.")
+
+    with _QUEUE_LOCK:
+        df = pd.read_csv(queue_path)
+        all_advisors = sorted(
+            a for a in df["asesor_sugerido"].dropna().astype(str).unique().tolist() if a.strip() != ""
+        )
+        other_advisors = [a for a in all_advisors if a != from_advisor]
+        if not other_advisors:
+            raise ValueError("No hay otros asesores disponibles para reasignar.")
+
+        if target_advisor is not None:
+            clean_target = str(target_advisor).strip()
+            if clean_target == from_advisor:
+                raise ValueError("El asesor destino debe ser distinto al asesor origen.")
+            targets = [clean_target]
+        else:
+            targets = other_advisors
+
+        mask = (df["asesor_sugerido"].astype(str) == str(from_advisor)) & (
+            df["estado_cola"].fillna("pendiente").astype(str) == "pendiente"
+        )
+        if only_today_capacity and "en_capacidad_hoy" in df.columns:
+            mask = mask & (df["en_capacidad_hoy"] == True)  # noqa: E712
+
+        idxs = df.index[mask].tolist()
+        if not idxs:
+            return {
+                "from_advisor": from_advisor,
+                "moved_count": 0,
+                "distribution": {},
+            }
+
+        dist: dict[str, int] = {}
+        for i, row_idx in enumerate(idxs):
+            dest = targets[i % len(targets)]
+            df.at[row_idx, "asesor_sugerido"] = dest
+            dist[dest] = dist.get(dest, 0) + 1
+
+        df["en_capacidad_hoy"] = _recompute_per_advisor_capacity(df, cfg)
+        _atomic_write_csv(df, queue_path)
+
+    sb = get_supabase_client()
+    if sb.enabled:
+        moved_records = df.loc[idxs].to_dict(orient="records")
+        sb.upsert_records("queue_state", moved_records, on_conflict="lead_id")
+
+    return {
+        "from_advisor": from_advisor,
+        "moved_count": len(idxs),
+        "distribution": dist,
+    }
 
 
 def close_day(

@@ -26,6 +26,8 @@ from clivi_prioritizer.config import load_settings
 from clivi_prioritizer.etl.cleaner import run_etl
 from clivi_prioritizer.model.scorer import (
     close_day,
+    reassign_advisor_pending_calls,
+    reassign_lead_advisor,
     run_scoring,
     score_incoming_lead,
     start_new_day,
@@ -846,6 +848,103 @@ def _render_coordinator_view() -> None:
         c2.metric("Pendientes bloque hoy", f"{len(pend_cap):,}")
         c3.metric("Contestó hoy", f"{int((queue_df['estado_cola'] == 'contesto').sum()):,}")
         c4.metric("No contestó hoy", f"{int((queue_df['estado_cola'] == 'no_contesto').sum()):,}")
+
+        with st.expander("Reasignar llamadas entre asesores", expanded=False):
+            advisors_avail = sorted(
+                a for a in queue_df["asesor_sugerido"].dropna().astype(str).unique().tolist() if a.strip() != ""
+            )
+            pending_rows = queue_df[queue_df["estado_cola"] == "pendiente"].copy()
+            r_col1, r_col2 = st.columns(2)
+
+            with r_col1:
+                st.markdown("**1. Mover una llamada específica**")
+                if pending_rows.empty:
+                    st.caption("No hay llamadas pendientes para reasignar.")
+                else:
+                    lead_options = pending_rows["lead_id"].astype(str).tolist()
+                    lead_labels = {
+                        str(r["lead_id"]): (
+                            f"#{int(r['ranking'])} · {r['lead_id']} · {r['asesor_sugerido']} · "
+                            f"{r['prioridad_tier']} · {r['telefono']}"
+                        )
+                        for _, r in pending_rows.iterrows()
+                    }
+                    sel_lead = st.selectbox(
+                        "Llamada pendiente",
+                        options=lead_options,
+                        format_func=lambda lid: lead_labels[lid],
+                        key="coord_reassign_lead",
+                    )
+                    cur_adv = str(
+                        pending_rows.loc[pending_rows["lead_id"].astype(str) == sel_lead, "asesor_sugerido"].iloc[0]
+                    )
+                    dest_options = [a for a in advisors_avail if a != cur_adv]
+                    dest_adv = st.selectbox(
+                        "Nuevo asesor asignado",
+                        options=dest_options if dest_options else advisors_avail,
+                        key="coord_reassign_dest",
+                    )
+                    if st.button("Reasignar llamada", type="primary", use_container_width=True):
+                        res_r = reassign_lead_advisor(sel_lead, dest_adv, settings)
+                        _log_audit_event(
+                            rol="coordinador",
+                            usuario="Coordinador",
+                            accion="reasignar_asesor",
+                            lead_id=sel_lead,
+                            asignado_original=res_r["old_advisor"],
+                            detalle=f"Reasignado de {res_r['old_advisor']} a {res_r['new_advisor']}",
+                        )
+                        st.success(
+                            f"Lead {sel_lead} reasignado de {res_r['old_advisor']} a {res_r['new_advisor']}."
+                        )
+                        st.rerun()
+
+            with r_col2:
+                st.markdown("**2. Redistribuir pendientes de un asesor (ej. ausencia)**")
+                if len(advisors_avail) < 2:
+                    st.caption("Se necesitan al menos 2 asesores para redistribuir carga.")
+                else:
+                    src_adv = st.selectbox(
+                        "Asesor origen",
+                        options=advisors_avail,
+                        key="coord_bulk_src",
+                    )
+                    bulk_targets = ["Distribuir equitativamente entre el resto"] + [
+                        a for a in advisors_avail if a != src_adv
+                    ]
+                    bulk_dest = st.selectbox(
+                        "Destino de los pendientes",
+                        options=bulk_targets,
+                        key="coord_bulk_dest",
+                    )
+                    only_cap_bulk = st.checkbox(
+                        "Mover solo el bloque sugerido de hoy",
+                        value=True,
+                        key="coord_bulk_cap",
+                    )
+                    if st.button("Reasignar pendientes del asesor", use_container_width=True):
+                        target_arg = None if bulk_dest.startswith("Distribuir") else bulk_dest
+                        res_b = reassign_advisor_pending_calls(
+                            src_adv,
+                            target_arg,
+                            settings,
+                            only_today_capacity=only_cap_bulk,
+                        )
+                        if res_b["moved_count"] == 0:
+                            st.info(f"{src_adv} no tiene llamadas pendientes en el bloque seleccionado.")
+                        else:
+                            dist_txt = ", ".join(f"{k}: {v}" for k, v in res_b["distribution"].items())
+                            _log_audit_event(
+                                rol="coordinador",
+                                usuario="Coordinador",
+                                accion="reasignar_carga_asesor",
+                                asignado_original=src_adv,
+                                detalle=f"Movidas {res_b['moved_count']} llamadas ({dist_txt})",
+                            )
+                            st.success(
+                                f"Se reasignaron {res_b['moved_count']} llamadas de {src_adv} ({dist_txt})."
+                            )
+                            st.rerun()
 
         f1, f2, f3, f4 = st.columns(4)
         asesor_sel = f1.multiselect("Asesor asignado", sorted(queue_df["asesor_sugerido"].unique()))
